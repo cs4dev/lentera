@@ -1,0 +1,67 @@
+@import "tailwindcss";
+@import "preline/variants.css";
+@import "preline/theme.css";
+
+/* Lentera on Preline's theme tokens: deep green, warm ivory, lantern gold. */
+:root {
+  --background: #f6f7f3;
+  --background-1: #edf1ec;
+  --foreground: #173631;
+  --border: #dbe3dd;
+  --border-line-3: #8fa59c;
+  --primary: #086454;
+  --primary-hover: #064b41;
+  --primary-focus: #064b41;
+  --primary-active: #064b41;
+  --layer-line: #dbe3dd;
+  --layer-foreground: #173631;
+  --layer-hover: #f1f5f1;
+  --layer-focus: #f1f5f1;
+  --surface: #edf1ec;
+  --surface-foreground: #173631;
+  --muted-foreground-2: #4b605c;
+  --destructive: #b3261e;
+  --destructive-hover: #8c1d18;
+  --dropdown-item-foreground: #173631;
+  --dropdown-item-hover: #edf1ec;
+}
+@theme {
+  --font-sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-serif: Georgia, "Times New Roman", serif;
+  --color-deep: #103d37;
+  --color-ivory: #f9f6ed;
+  --color-gold: #efce93;
+}
+@layer base {
+  html {
+    color-scheme: light;
+  }
+  body {
+    @apply bg-background text-foreground font-sans text-sm antialiased;
+  }
+  button {
+    cursor: pointer;
+  }
+  button:disabled {
+    cursor: not-allowed;
+  }
+  h1,
+  h2 {
+    text-wrap: balance;
+  }
+  :focus-visible {
+    outline: 3px solid #a2490a;
+    outline-offset: 2px;
+  }
+  dialog::backdrop {
+    background: rgb(16 40 36 / 0.45);
+  }
+  /* biome-ignore-start lint/complexity/noImportantStyles: must win over every utility */
+  @media (prefers-reduced-motion: reduce) {
+    * {
+      animation: none !important;
+      transition: none !important;
+    }
+  }
+  /* biome-ignore-end lint/complexity/noImportantStyles: must win over every utility */
+}

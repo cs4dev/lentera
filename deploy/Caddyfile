@@ -1,0 +1,39 @@
+{
+	admin off
+	auto_https off
+	# Behind an HTTPS proxy, keep its X-Forwarded-Proto, so the visitor cookie is marked Secure.
+	servers {
+		trusted_proxies static private_ranges
+	}
+}
+:8080 {
+	encode gzip
+	root * /srv
+
+	@api path /trpc/* /ready
+	handle @api {
+		reverse_proxy api:3000
+	}
+
+	handle {
+		# The same headers as secureHeaders in app/server/app.ts. Change both.
+		header {
+			Content-Security-Policy "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; form-action 'none'"
+			Cross-Origin-Opener-Policy same-origin
+			Cross-Origin-Resource-Policy same-origin
+			Origin-Agent-Cluster ?1
+			Referrer-Policy no-referrer
+			Strict-Transport-Security "max-age=15552000; includeSubDomains"
+			X-Content-Type-Options nosniff
+			X-Frame-Options SAMEORIGIN
+			Cache-Control no-cache
+			-Server
+		}
+		@img path /img/*
+		header @img Cache-Control "public, max-age=86400"
+		# A missing file is a 404. Every other path is a client route.
+		@route not path_regexp \.(js|css|jpg)$
+		rewrite @route /index.html
+		file_server
+	}
+}

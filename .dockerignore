@@ -1,0 +1,9 @@
+# Only what the build needs. Keeps .env and its key out of every image.
+*
+!package.json
+!pnpm-lock.yaml
+!tsconfig.json
+!app
+!scripts/build.sh
+!docs/mockups/img
+!deploy/Caddyfile
