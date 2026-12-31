@@ -2,8 +2,9 @@
 import { Hono } from 'hono'
 import { catalogue, nights } from '../shared/catalogue.ts'
 import { type Db, getSetting, record, setSetting } from './db.ts'
-import { log } from './env.ts'
+import { Known, log } from './env.ts'
 import { Refused } from './refused.ts'
+import { lockOrder } from './reservations.ts'
 import { profiles, reservations, soldElsewhere } from './seed.ts'
 
 const token = crypto.randomUUID()
@@ -55,7 +56,7 @@ export async function importAll(db: Db, base: string, timeoutMs = 1500) {
       headers: { authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(timeoutMs),
     })
-    if (!res.ok) throw new Error(`Property system answered ${res.status}`)
+    if (!res.ok) throw new Known(`Property system answered ${res.status}`)
     return res.json() as Promise<T>
   }
   try {
@@ -63,13 +64,14 @@ export async function importAll(db: Db, base: string, timeoutMs = 1500) {
     const people = await get<typeof profiles>('profiles')
     const stock = await get<ReturnType<typeof inventory>>('inventory')
     const counts = await db.begin(async (tx) => {
+      await tx`select pg_advisory_xact_lock(4311)` // never during a reset
       for (const r of res)
         await tx`insert into reservations ${tx(r, 'id', 'room', 'party', 'arrive', 'depart')} on conflict (id) do update
           set room = excluded.room, party = excluded.party, arrive = excluded.arrive, depart = excluded.depart`
       for (const p of people)
         await tx`insert into profiles ${tx(p, 'id', 'name', 'phone', 'notes')} on conflict (id) do update
           set name = excluded.name, phone = excluded.phone, notes = excluded.notes`
-      const rows = stock.map((s) => ({ pool: 'guest', sku: s.sku, date: s.date, capacity: s.places }))
+      const rows = stock.map((s) => ({ pool: 'guest', sku: s.sku, date: s.date, capacity: s.places })).sort(lockOrder)
       // Never drops below what is already held here: those places are promised to guests.
       const touched = await tx<{ added: boolean }[]>`
         insert into inventory ${tx(rows, 'pool', 'sku', 'date', 'capacity')}
@@ -95,4 +97,13 @@ export async function importAll(db: Db, base: string, timeoutMs = 1500) {
     if (before.lastOk) await record(db, 'sync_failed')
     throw new Refused('unavailable', 'The property system did not answer in time. New holds are paused.')
   }
+}
+
+/** A failed import would pause holds for everyone until someone retried, so it retries by itself. */
+export async function retryImport(db: Db, base: string) {
+  const { ok, failedAt } = await syncState(db)
+  if (ok || !failedAt || Date.now() - Date.parse(failedAt) < 5 * 60_000) return
+  await importAll(db, base).catch((e) => {
+    if (!(e instanceof Refused)) throw e
+  })
 }

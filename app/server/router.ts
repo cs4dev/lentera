@@ -68,7 +68,10 @@ const events = async (db: Db) =>
   db<LogEvent[]>`select id, at, type, message, data from events where run_id = (select max(id) from runs) order by id`
 
 export const router = t.router({
-  status: base.query(async ({ ctx }) => ({ ai: await desk.aiState(ctx.db), drafts: await desk.draftsLeft(ctx.db) })),
+  status: base.query(async ({ ctx }) => ({
+    ai: await desk.aiState(ctx.db, ctx.visitor),
+    drafts: await desk.draftsLeft(ctx.db),
+  })),
 
   guest: t.router({
     list: guest.query(({ ctx }) => desk.guestList(ctx.db)),
@@ -153,9 +156,8 @@ export const router = t.router({
     evaluation: owner.query(() => compareDrafts()),
     pause: owner
       .input(z.object({ reason: z.string().trim().min(1).max(120) }))
-      .mutation(({ ctx, input }) => desk.setPaused(ctx.db, true, input.reason)),
-    resume: owner.mutation(({ ctx }) => desk.setPaused(ctx.db, false)),
-    reset: owner.mutation(({ ctx }) => desk.reset(ctx.db)),
+      .mutation(({ ctx, input }) => desk.setPaused(ctx.db, ctx.visitor, true, input.reason)),
+    resume: owner.mutation(({ ctx }) => desk.setPaused(ctx.db, ctx.visitor, false)),
     sync: owner.query(({ ctx }) => syncState(ctx.db)),
     importNow: owner.mutation(({ ctx }) => importAll(ctx.db, ctx.pms)),
     simulateTimeout: owner.mutation(async ({ ctx }) => {

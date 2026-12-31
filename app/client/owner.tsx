@@ -159,7 +159,7 @@ function sentence(e: ActivityData['log'][number]): string {
 function Activity() {
   const { data, error } = useLoad(['activity'], () => api.owner.activity.query(), 4000)
   const status = useLoad(['status'], () => api.status.query(), 4000).data
-  const [asking, setAsking] = useState<'pause' | 'reset'>()
+  const [asking, setAsking] = useState<'pause'>()
   const [reason, setReason] = useState('')
   const act = useAct(
     (run: () => Promise<unknown>) => run(),
@@ -187,7 +187,6 @@ function Activity() {
             Pause AI drafting
           </Button>
         )}
-        <Button onClick={() => setAsking('reset')}>Reset the demo</Button>
       </div>
       {!asking && <Problem error={act.error} />}
       {ai.paused && (
@@ -267,8 +266,8 @@ function Activity() {
             }}
           >
             <p>
-              Associates can still write replies by hand, and the checks keep running. This affects everyone using the
-              demo, until someone resumes it or it resets at 04:00 Singapore time.
+              Associates can still write replies by hand, and the checks keep running. This affects only your own visit,
+              until you resume it or the demo resets at 04:00 Singapore time.
             </p>
             <label className="block font-medium">
               Reason, shown to associates
@@ -288,23 +287,6 @@ function Activity() {
               </Button>
             </div>
           </form>
-        </Dialog>
-      )}
-      {asking === 'reset' && (
-        <Dialog title="Reset the demo?" onClose={() => setAsking(undefined)}>
-          <p>
-            All seven sample messages open again, guest requests are deleted and held places are released. The current
-            log is archived, not deleted. Anyone using the demo now loses their open reply.
-          </p>
-          <div className="mt-5 space-y-3">
-            <Problem error={act.error} />
-            <div className="flex justify-end gap-2">
-              <Button onClick={() => setAsking(undefined)}>Cancel</Button>
-              <Button look="stop" busy={act.isPending} onClick={() => act.mutate(() => api.owner.reset.mutate())}>
-                Reset the demo
-              </Button>
-            </div>
-          </div>
         </Dialog>
       )}
     </Page>
@@ -455,7 +437,9 @@ function Property() {
               {fail.isPending ? 'Waiting for the timeout…' : 'Demo: make the next import time out'}
             </Button>
           </div>
-          <Note>A failed import pauses new holds for everyone using the demo, until someone retries.</Note>
+          <Note>
+            A failed import pauses new holds for everyone using the demo, until someone retries or five minutes pass.
+          </Note>
         </>
       )}
       <Problem error={retry.error ?? fail.error} />

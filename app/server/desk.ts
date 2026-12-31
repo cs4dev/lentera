@@ -16,9 +16,9 @@ import { type Db, demoDay, getSetting, type Q, record, setSetting, spend, used }
 import { type Job, type Page, type Step, writeLive, writeScripted } from './draft.ts'
 import { env, log } from './env.ts'
 import { handbook } from './handbook.ts'
-import { syncState } from './pms.ts'
+import { retryImport, syncState } from './pms.ts'
 import { Refused } from './refused.ts'
-import { activeService, release } from './reservations.ts'
+import { activeService, lockOrder, release } from './reservations.ts'
 import { portalGuests, samples } from './seed.ts'
 
 export type Status =
@@ -61,7 +61,10 @@ export interface Row {
 
 const HOLD_HOURS = 24
 const LOCK_MINUTES = 10
+const IDLE_MINUTES = 30
 export const REQUESTS_A_DAY = 3
+/** All visitors together. Clearing cookies resets the limit above, but not this one. */
+export const ALL_REQUESTS_A_DAY = 200
 const pages = new Map(handbook.map((p) => [p.page, p]))
 
 // ---------- Reading ----------
@@ -102,7 +105,9 @@ export interface AiState {
   reason: string
   at: string | null
 }
-export const aiState = (q: Q) => getSetting<AiState>(q, 'ai', { paused: false, reason: '', at: null })
+/** Each visitor pauses the AI for themselves, so nobody can switch the demo off for others. */
+export const aiState = (q: Q, visitor: string) =>
+  getSetting<AiState>(q, `ai:${visitor}`, { paused: false, reason: '', at: null })
 export async function draftsLeft(q: Q) {
   return { live: env.live, left: Math.max(0, env.draftCap - (await used(q, 'drafts'))), cap: env.draftCap }
 }
@@ -178,7 +183,8 @@ export async function messageDetail(q: Q, id: string, visitor: string) {
     left: Object.fromEntries((row.draft?.offers ?? []).map((o) => [o.sku, days(o.sku)])),
     decision: row.decision,
     waitingSince: row.waiting_since,
-    managerNote: row.manager_note,
+    // Free text, so only its writer reads it.
+    managerNote: row.manager_note && (row.locked_by === visitor ? row.manager_note : 'The outcome is recorded.'),
     decidedAt: row.decided_at,
     expiresAt: row.expires_at,
     lockedAt: lockedByOther(row, visitor) ? row.locked_at : null,
@@ -282,13 +288,13 @@ export async function findSource(db: Db, id: string, visitor: string, claim: str
 
 // ---------- Drafting ----------
 
-const running = new Map<string, AbortController>()
+const running = new Map<string, { controller: AbortController; visitor: string }>()
 /** Resolves when no draft is being written. Tests wait on it. */
 export const settled = async () => {
   while (running.size) await Bun.sleep(5)
 }
-export const abortDrafts = () => {
-  for (const c of running.values()) c.abort()
+export const abortDrafts = (visitor?: string) => {
+  for (const r of running.values()) if (!visitor || r.visitor === visitor) r.controller.abort()
 }
 export const writers = { live: writeLive, scripted: writeScripted, pace: 350 }
 
@@ -298,7 +304,7 @@ export async function startDraft(
   visitor: string,
   opts: { redraft: boolean; instruction?: string },
 ) {
-  if ((await aiState(db)).paused) throw new Refused('paused', 'AI drafting is paused by the product owner.')
+  if ((await aiState(db, visitor)).paused) throw new Refused('paused', 'AI drafting is paused by the product owner.')
   const job = crypto.randomUUID()
   const row = await db.begin(async (tx) => {
     const found = await find(tx, id, visitor, true)
@@ -312,7 +318,7 @@ export async function startDraft(
   })
   const live = env.live && (await spend(db, 'drafts', env.draftCap))
   const controller = new AbortController()
-  running.set(job, controller)
+  running.set(job, { controller, visitor })
   void write(db, row, job, live, opts, controller.signal).finally(() => running.delete(job))
 }
 
@@ -396,7 +402,7 @@ export async function cancelDraft(db: Db, id: string, visitor: string) {
   mustHoldLock(row, visitor)
   if (!row.drafting) return
   await db`update messages set drafting = null where id = ${id}`
-  running.get(row.drafting.job)?.abort()
+  running.get(row.drafting.job)?.controller.abort()
 }
 
 // ---------- Approving, confirming, declining ----------
@@ -418,14 +424,13 @@ export async function approve(db: Db, id: string, visitor: string, input?: unkno
         throw new Refused('places', bad[0]!.problems.join(' '))
       if (bad.length) throw new Refused('conflict', `Fix this first: ${bad[0]!.problems[0]}`)
       const service = await activeService(tx)
-      // Same order for everyone, so two approvals can never wait on each other.
-      const lines = [...draft.offers].sort((a, b) => `${a.sku} ${a.date}`.localeCompare(`${b.sku} ${b.date}`))
+      const lines = [...draft.offers].sort(lockOrder)
       for (const o of lines)
         if (!(await service.take(tx, id, row.pool, o)))
           throw new Refused('places', `${extras.get(o.sku)?.name} on ${longDate(o.date)} has just gone.`)
       const held = lines.length > 0
       await tx`update messages set status = ${held ? 'approved' : 'answered'}, draft = ${tx.json(draft as never)},
-        decided_at = now(), locked_by = null,
+        decided_at = now(), locked_by = ${visitor}, locked_at = now(),
         expires_at = ${held ? tx`now() + make_interval(hours => ${HOLD_HOURS})` : null} where id = ${id}`
       if (row.pool === 'guest')
         await record(tx, 'approve', row.number, {
@@ -464,7 +469,8 @@ async function answer(db: Db, id: string, visitor: string, by: By, stay: string 
     const value = held.reduce((sum, h) => sum + h.price, 0)
     if (yes) await tx`update holds set status = 'booked' where message_id = ${id} and status = 'held'`
     else await release(tx, id)
-    await tx`update messages set status = ${done}, decided_at = now(), expires_at = null where id = ${id}`
+    await tx`update messages set status = ${done}, decided_at = now(), expires_at = null,
+      locked_by = ${visitor}, locked_at = now() where id = ${id}`
     await record(tx, yes ? 'confirm' : 'decline', row.number, {
       by,
       value,
@@ -503,7 +509,8 @@ export async function reopen(db: Db, id: string, visitor: string, stay?: string)
     if (row.status === 'open') return
     if (row.status !== 'declined' && row.status !== 'expired')
       throw new Refused('conflict', 'This message is not waiting to be reopened.')
-    await tx`update messages set status = 'open', decided_at = null, locked_by = null where id = ${id}`
+    await tx`update messages set status = 'open', decided_at = null, locked_by = ${visitor},
+      locked_at = now() where id = ${id}`
     await record(tx, 'reopen', row.number)
   })
 }
@@ -526,9 +533,9 @@ export async function askManager(db: Db, id: string, visitor: string, kind: 'pro
     mustHoldLock(row, visitor)
     if (kind === 'promise' && !(row.draft && promiseSentences(row.draft.reply).length))
       throw new Refused('conflict', 'This reply makes no promise to authorise.')
-    if (row.drafting) running.get(row.drafting.job)?.abort()
+    if (row.drafting) running.get(row.drafting.job)?.controller.abort()
     await tx`update messages set status = ${kind}, waiting_since = now(), decision = null, drafting = null,
-      locked_by = null where id = ${id}`
+      locked_by = ${visitor}, locked_at = now() where id = ${id}`
     await record(tx, kind === 'promise' ? 'ask_promise' : 'handoff', row.number)
   })
 }
@@ -550,7 +557,7 @@ export async function decide(db: Db, id: string, visitor: string, authorise: boo
       throw new Refused('conflict', 'Reservations took this back. Nothing was recorded.')
     const authorised = authorise ? promiseSentences(row.draft.reply) : []
     await tx`update messages set status = 'open', decision = ${decision}, authorised = ${tx.json(authorised)},
-      waiting_since = null, decided_at = now() where id = ${id}`
+      waiting_since = null, decided_at = now(), locked_at = now() where id = ${id}`
     await record(tx, 'promise', row.number, { granted: authorise })
   })
 }
@@ -559,7 +566,8 @@ export async function recordOutcome(db: Db, id: string, visitor: string, note: s
     const row = await find(tx, id, visitor, true)
     if (row.status === 'closed' && row.manager_note === note) return
     if (row.status !== 'handover') throw new Refused('conflict', 'This is no longer waiting for you.')
-    await tx`update messages set status = 'closed', manager_note = ${note}, decided_at = now() where id = ${id}`
+    await tx`update messages set status = 'closed', manager_note = ${note}, decided_at = now(),
+      locked_by = ${visitor}, locked_at = now() where id = ${id}`
     await record(tx, 'outcome', row.number)
   })
 }
@@ -646,6 +654,8 @@ export async function sendRequest(db: Db, stay: string, visitor: string, body: s
   await db.begin(async (tx) => {
     if (!(await spend(tx, `visitor:${visitor}`, REQUESTS_A_DAY)))
       throw new Refused('limit', 'That is three requests today. You can send more after 04:00 Singapore time.')
+    if (!(await spend(tx, 'requests', ALL_REQUESTS_A_DAY)))
+      throw new Refused('limit', 'The demo has reached its limit for today. You can still try the staff roles.')
     // One insert at a time per run, so message numbers stay unique.
     await tx`select pg_advisory_xact_lock(4310)`
     const subject = words.length > 48 ? `${words.slice(0, 47).trimEnd()}…` : words
@@ -661,7 +671,6 @@ export async function sendRequest(db: Db, stay: string, visitor: string, body: s
 
 // ---------- Runs ----------
 
-const emptyAi: AiState = { paused: false, reason: '', at: null }
 /** Starts a new run: guest text goes, sample messages open again, the old log stays under its run. */
 export async function reset(db: Db, onlyIfOld = false) {
   const done = await db.begin(async (tx) => {
@@ -676,7 +685,7 @@ export async function reset(db: Db, onlyIfOld = false) {
     for (const [i, s] of samples.entries())
       await tx`insert into messages (id, number, run_id, stay_id, subject, body)
         select ${s.id}, ${i + 1}, max(id), ${s.stay}, ${s.subject}, ${s.body} from runs`
-    await setSetting(tx, 'ai', emptyAi)
+    await tx`delete from settings where key like 'ai:%'` // hard-delete: SPEC §4 (reasons typed by visitors)
     if (run) await record(tx, 'reset')
     return true
   })
@@ -684,18 +693,33 @@ export async function reset(db: Db, onlyIfOld = false) {
   return done
 }
 
-export async function setPaused(db: Db, paused: boolean, reason = '') {
+export async function setPaused(db: Db, visitor: string, paused: boolean, reason = '') {
   await db.begin(async (tx) => {
-    await setSetting(tx, 'ai', { paused, reason, at: new Date().toISOString() } satisfies AiState)
+    await setSetting(tx, `ai:${visitor}`, { paused, reason, at: new Date().toISOString() } satisfies AiState)
     await record(tx, paused ? 'pause' : 'resume')
   })
-  // Drafts being written stop too, so no further model call is made.
-  if (paused) abortDrafts()
+  // This visitor's draft stops too, so no further model call is made for them.
+  if (paused) abortDrafts(visitor)
 }
-/** Runs every 30 seconds: ends old holds and starts the new day's run at 04:00. */
-export async function tick(db: Db) {
+/** Puts sample messages that nobody is using back as they were, so the next visitor starts fresh. */
+export async function restoreIdle(db: Db) {
+  const idle = db`visitor is null and pool = 'guest' and drafting is null
+    and locked_at < now() - make_interval(mins => ${IDLE_MINUTES})`
+  for (const { id } of await db<{ id: string }[]>`select id from messages where ${idle}`)
+    await db.begin(async (tx) => {
+      const rows = await tx`update messages set status = 'open', draft = null, original = null, source = null,
+        version = version + 1, opened = '{}', authorised = '[]', decision = null, steps = '[]', failed = false,
+        locked_by = null, locked_at = null, waiting_since = null, manager_note = null, decided_at = null, expires_at = null
+        where id = ${id} and ${idle} returning id`
+      if (rows.length) await release(tx, id, true)
+    })
+}
+/** Runs every 30 seconds: ends old holds, starts the new day's run at 04:00, and undoes what a visitor left behind. */
+export async function tick(db: Db, pms: string) {
   await expireHolds(db)
   await reset(db, true)
+  await restoreIdle(db)
+  await retryImport(db, pms)
   // A draft that a restart cut off would otherwise spin for ever.
   await db`update messages set drafting = null, failed = true
     where drafting is not null and (drafting->>'startedAt')::timestamptz < now() - interval '3 minutes'`

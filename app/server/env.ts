@@ -15,12 +15,22 @@ export const env = {
 type Fields = Record<string, unknown>
 const write = (level: string, message: string, fields: Fields) =>
   process.stdout.write(`${JSON.stringify({ ...fields, at: new Date().toISOString(), level, message })}\n`)
+/** An error whose text is ours, so it is safe to log. */
+export class Known extends Error {}
+/** Other errors can quote guest or model text (JSON, validation, SQL), so only the name, code and place are kept. */
+const describe = (error: unknown) => {
+  if (!(error instanceof Error)) return { error: 'unknown' }
+  if (error instanceof Known) return { error: error.message }
+  const { code, status } = error as { code?: unknown; status?: unknown }
+  const place = error.stack?.match(/[\w.-]+\.[jt]sx?:\d+:\d+(?=\)?$)/m)?.[0]
+  return { error: error.name, code: code ?? status, place }
+}
 /** One JSON line per event. Never pass guest text to it. */
 export const log = {
   info: (message: string, fields: Fields = {}) => write('info', message, fields),
   error: (message: string, error: unknown, fields: Fields = {}) =>
     write('error', message, {
       ...fields,
-      error: error instanceof Error ? `${error.name}: ${error.message}` : 'unknown',
+      ...describe(error),
     }),
 }

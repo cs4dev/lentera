@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test'
-import { demoDay, spend } from '../app/server/db.ts'
-import { abortDrafts, reset, settled, tick, writers } from '../app/server/desk.ts'
-import { env } from '../app/server/env.ts'
+import { demoDay, spend, type Tx } from '../app/server/db.ts'
+import { ALL_REQUESTS_A_DAY, abortDrafts, reset, restoreIdle, settled, tick, writers } from '../app/server/desk.ts'
+import { env, Known, log } from '../app/server/env.ts'
+import { importAll, retryImport } from '../app/server/pms.ts'
 import { runRace } from '../app/server/race.ts'
 import { switchProvider } from '../app/server/reservations.ts'
 import { samples } from '../app/server/seed.ts'
@@ -237,7 +238,7 @@ test('AC-9 holds last 24 hours and go back exactly once', async () => {
   expect((await v.act('associate', 'desk.approve', { id: 'm1' })).status).toBe(200)
   await s.db`update messages set expires_at = now() where id = 'm1'`
   expect((await v.act('guest', 'guest.confirm', { stay: 'elena', id: 'm1' })).status).toBe(409)
-  await Promise.all([tick(s.db), tick(s.db)])
+  await Promise.all([tick(s.db, ''), tick(s.db, '')])
   expect(await held('SPA-HERBAL', '2027-01-15')).toBe(0)
   expect((await v.ask('guest', 'guest.stay', { stay: 'elena' })).data.requests[0].status).toBe('ended')
   // "Check and hold again" runs every check again.
@@ -351,7 +352,7 @@ test('AC-14 the log holds no guest text, survives a reset, and a new day starts 
 
   const events = async () => (await s.db<{ n: number }[]>`select count(*)::int as n from events`)[0]!.n
   const before = await events()
-  expect((await v.act('owner', 'owner.reset')).status).toBe(200)
+  expect(await reset(s.db)).toBe(true)
   expect(await events()).toBe(before + 1)
   const activity = (await v.ask('owner', 'owner.activity')).data
   expect(activity.empty).toBe(true)
@@ -366,6 +367,84 @@ test('AC-14 the log holds no guest text, survives a reset, and a new day starts 
   expect(await reset(s.db, true)).toBe(true)
   expect(demoDay(new Date('2027-01-01T19:59:00Z'))).toBe('2027-01-01') // 03:59 in Singapore
   expect(demoDay(new Date('2027-01-01T20:00:00Z'))).toBe('2027-01-02') // 04:00
+})
+
+test('AC-21 one visitor cannot use up, switch off or wipe the demo for others', async () => {
+  const [a, b] = [s.visitor(), s.visitor()]
+  const send = (v: typeof a) =>
+    v.act('guest', 'guest.send', { stay: 'maya', body: 'A spa treatment please', ticks: [] })
+  await s.db`insert into usage values (${demoDay()}, 'requests', ${ALL_REQUESTS_A_DAY - 1})`
+  expect((await send(a)).status).toBe(200)
+  expect((await send(b)).error?.data.reason).toBe('limit')
+  expect((await b.ask('guest', 'guest.stay', { stay: 'maya' })).data.left).toBe(3) // the refusal cost nothing
+
+  await a.act('owner', 'owner.pause', { reason: 'Typed by A' })
+  expect((await b.ask('owner', 'status')).data.ai).toMatchObject({ paused: false, reason: '' })
+  expect((await b.draft('m5')).message.state).toBe('ready')
+
+  expect((await a.act('owner', 'owner.reset')).status).toBe(404)
+  expect((await b.act('guest', 'guest.resetRequests')).status).toBe(404)
+  expect((await a.ask('owner', 'status')).data.ai.paused).toBe(true)
+  await reset(s.db)
+  expect((await a.ask('owner', 'status')).data.ai.paused).toBe(false)
+  expect(await s.db`select 1 from settings where key like 'ai:%'`).toHaveLength(0)
+
+  await a.act('associate', 'desk.handOver', { id: 'm3' })
+  await a.act('manager', 'manager.outcome', { id: 'm3', note: 'Words typed by A' })
+  const note = async (v: typeof a) => (await v.ask('associate', 'desk.message', { id: 'm3' })).data.managerNote
+  expect(await note(a)).toBe('Words typed by A')
+  expect(await note(b)).toBe('The outcome is recorded.')
+})
+
+test('AC-21 an idle sample message starts fresh and gives its places back, booked ones too', async () => {
+  const v = await approveElena()
+  await v.act('guest', 'guest.confirm', { stay: 'elena', id: 'm1' })
+  const places = async () => (await s.db`select sum(held)::int as n from inventory where pool = 'guest'`)[0]!.n
+  const mine = (await v.act('guest', 'guest.send', { stay: 'maya', body: 'Hello', ticks: [] })).data.id
+  await v.act('associate', 'desk.writeByHand', { id: mine })
+  expect(await places()).toBeGreaterThan(0)
+  await restoreIdle(s.db)
+  expect((await v.ask('associate', 'desk.message', { id: 'm1' })).data.status).toBe('booked')
+
+  await s.db`update messages set locked_at = now() - interval '31 minutes' where locked_at is not null`
+  await Promise.all([restoreIdle(s.db), restoreIdle(s.db)])
+  expect((await v.ask('associate', 'desk.message', { id: 'm1' })).data).toMatchObject({ status: 'open', draft: null })
+  expect((await v.ask('associate', 'desk.message', { id: mine })).data.draft).not.toBeNull()
+  expect(await places()).toBe(0)
+  await ledgerAgrees()
+  await approveElena(v)
+  await ledgerAgrees()
+})
+
+test('an import locks places in the same order as an approval, so neither can deadlock the other', async () => {
+  const lock = (tx: Tx, sku: string) =>
+    tx`select 1 from inventory where pool = 'guest' and sku = ${sku} and date = '2027-01-14' for update`
+  let importing: Promise<unknown> | undefined
+  await s.db.begin(async (tx) => {
+    await lock(tx, 'DIN-BEACH') // the first place in the shared order
+    importing = importAll(s.db, `${s.base}/mock-pms`)
+    await Bun.sleep(300) // the import now waits for that place and must hold no later one
+    await lock(tx, 'SPA-DEEP')
+  })
+  expect(await importing).toMatchObject({ ok: true })
+})
+
+test('AC-22 the log keeps the kind of an error and drops its text', () => {
+  const lines: string[] = []
+  const write = process.stdout.write
+  process.stdout.write = ((line: string) => lines.push(line) > 0) as typeof write
+  try {
+    log.error('a', new SyntaxError('Unexpected "Elena is allergic"'))
+    log.error('b', Object.assign(new Error('bad value Elena'), { code: '22P02' }))
+    log.error('c', new Known('No usable draft (refusal)'))
+  } finally {
+    process.stdout.write = write
+  }
+  expect(lines.join('')).not.toContain('Elena')
+  expect(JSON.parse(lines[0]!).error).toBe('SyntaxError')
+  expect(JSON.parse(lines[0]!).place).toMatch(/server\.test\.ts:\d+/)
+  expect(JSON.parse(lines[1]!).code).toBe('22P02')
+  expect(JSON.parse(lines[2]!).error).toBe('No usable draft (refusal)')
 })
 
 test('AC-15 100 approvals for one place: one hold, 99 refusals, on both services', async () => {
@@ -414,6 +493,12 @@ test('AC-17 a timeout pauses new holds until a retry works, and a replay adds no
   expect((await v.act('owner', 'owner.importNow')).data.counts).toMatchObject({ changed: 0, added: 0 })
   expect(await rows()).toBe(before)
   expect((await v.act('associate', 'desk.approve', { id: 'm5' })).status).toBe(200)
+  await v.act('owner', 'owner.simulateTimeout')
+  await retryImport(s.db, `${s.base}/mock-pms`)
+  expect((await v.ask('owner', 'owner.sync')).data.ok).toBe(false) // too soon
+  await s.db`update settings set value = value || '{"failedAt":"2026-01-01T00:00:00Z"}' where key = 'sync'`
+  await retryImport(s.db, `${s.base}/mock-pms`)
+  expect((await v.ask('owner', 'owner.sync')).data.ok).toBe(true)
   expect((await fetch(`${s.base}/mock-pms/profiles`)).status).toBe(401)
 }, 20_000)
 
@@ -436,7 +521,7 @@ test('AC-18 a mismatch blocks the switch; switching and going back keep every bo
 }, 20_000)
 
 test('other sites cannot post here', async () => {
-  const res = await fetch(`${s.base}/trpc/owner.reset`, {
+  const res = await fetch(`${s.base}/trpc/owner.resume`, {
     method: 'POST',
     body: '{}',
     headers: { 'content-type': 'text/plain', origin: 'https://evil.example', 'x-role': 'owner' },

@@ -107,7 +107,7 @@ function Done({ rows }: { rows: { state: State }[] }) {
       </h1>
       <p className="text-base">
         {has('approved', 'answered', 'booked')} approved, {has('promise', 'handover')} with the duty manager. The demo
-        resets at 04:00 Singapore time, or the product owner can reset it now.
+        resets at 04:00 Singapore time.
       </p>
     </main>
   )

@@ -15,6 +15,9 @@ export interface ReservationService {
   /** Takes the places, or returns false. Replaying the same line takes nothing more. */
   take(tx: Tx, messageId: string, pool: string, line: Line): Promise<boolean>
 }
+/** Places are always locked in this order, so two transactions can never wait on each other. */
+export const lockOrder = (a: { sku: string; date: string }, b: { sku: string; date: string }) =>
+  key(a.sku, a.date) < key(b.sku, b.date) ? -1 : 1
 const key = (sku: string, date: string) => `${sku} ${date}`
 const toMap = (rows: Iterable<{ sku: string; date: string; left: number }>) =>
   new Map([...rows].map((r) => [key(r.sku, r.date), r.left]))
@@ -60,11 +63,11 @@ const services: Record<ProviderName, ReservationService> = { legacy, internal }
 export const activeProvider = async (q: Q) => getSetting<ProviderName>(q, 'provider', 'legacy')
 export const activeService = async (q: Q) => services[await activeProvider(q)]
 
-/** Gives held places back. Each hold is released exactly once, whoever asks first. */
-export async function release(tx: Tx, messageId: string) {
+/** Gives held places back, and booked ones when asked. Each is released exactly once, whoever asks first. */
+export async function release(tx: Tx, messageId: string, bookedToo = false) {
   const rows = await tx<{ pool: string; sku: string; date: string; qty: number }[]>`update holds
-    set status = 'released' where message_id = ${messageId} and status = 'held' returning pool, sku, date, qty`
-  for (const h of rows)
+    set status = 'released' where message_id = ${messageId} and status in ('held', ${bookedToo ? 'booked' : 'held'}) returning pool, sku, date, qty`
+  for (const h of [...rows].sort(lockOrder))
     await tx`update inventory set held = held - ${h.qty}
       where pool = ${h.pool} and sku = ${h.sku} and date = ${h.date}`
   return rows.length

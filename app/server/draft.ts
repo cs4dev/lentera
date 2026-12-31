@@ -15,6 +15,7 @@ import {
   sentences,
 } from '../shared/checks.ts'
 import { draftSchema } from '../shared/draft-schema.ts'
+import { Known } from './env.ts'
 import { type Sample, samples } from './seed.ts'
 
 export const MODEL = 'claude-sonnet-5-6'
@@ -195,7 +196,7 @@ export async function writeLive(
     })
     last = await stream.finalMessage()
   }
-  if (last?.stop_reason !== 'end_turn') throw new Error(`No usable draft (${last?.stop_reason ?? 'no answer'})`)
+  if (last?.stop_reason !== 'end_turn') throw new Known(`No usable draft (${last?.stop_reason ?? 'no answer'})`)
   const raw = last.content.flatMap((b) => (b.type === 'text' ? [b.text] : [])).join('')
   return { draft: addName(r, draftSchema.parse(JSON.parse(raw))), opened: [...opened] }
 }

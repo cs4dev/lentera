@@ -4,6 +4,8 @@ Lentera helps a resort's reservations team answer guests before they arrive. AI 
 
 This is a demo. The resort, its guests and its prices are fictional, and the photos are AI-generated. It is not affiliated with any hotel group. No email is sent and nothing is charged.
 
+**Live demo:** [lentera.cs4dev.io](https://lentera.cs4dev.io). No password. Everyone shares one demo: a sample message returns to its original state after 30 idle minutes, and everything resets at 04:00 Singapore time.
+
 ![A draft blocked because it offers almond oil to a guest with a nut allergy](docs/screens/blocked.jpg)
 
 *The draft reads well, but it offers an almond-oil treatment to a guest with a nut allergy. The checks catch it, and approval stays locked.*
